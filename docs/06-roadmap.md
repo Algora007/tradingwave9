@@ -115,6 +115,8 @@ Phases 8, 10 and 11 can run in parallel with execution work once the platform fo
 
 ## Phase 8 — WaveAI
 
+> **Status (2026-12-10): working build.** Done: AI gateway with provider abstraction and failover, per-user and per-org metering with daily quotas, operator-attested no-training switch; tool registry with declared read/write access, a hard-deny list (orders, live deployment, risk limits, kill switch, broker, funds) enforced at registration and invocation, and writes (draft strategy, backtest, paper deployment) only as proposals confirmed by the same user; seven agents (strategy builder, backtest explainer, research, analytics, risk monitor, portfolio, developer support) that answer from read tools with an LLM when a key is configured, else in an honestly labelled rule-based mode; input refusals and output filter for advice and return claims, SEBI-style disclaimer; AI audit entries in the hash chain with PII redaction (also applied before anything reaches a provider); WaveAI workspace UI. Security suite (no AI path can order, deploy live or change limits), red-team set and evaluation thresholds pass in CI. Open exit criteria: DPDP review sign-off, contractual no-training terms with the production provider, client-agreed evaluation thresholds, counsel's view on backtest explanations vs research. Design, tools and evaluation: [08 — WaveAI](08-waveai.md).
+
 | Deliverables | Exit criteria |
 |---|---|
 | AI gateway (provider abstraction, metering, no-training terms), tool registry with read/write permissions | Security test: no AI path can deploy live, place orders or change limits |

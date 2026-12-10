@@ -31,7 +31,7 @@ CREATE → BACKTEST → ANALYZE → PAPER TRADE → CONNECT BROKER → DEPLOY �
 | 5 | Paper Trading | **Working build**: virtual accounts, deployments, fills, P&L, reset — no broker egress |
 | 6 | Broker Adapter (one Indian broker) | **In progress — working build (read-only)**: Angel One SmartAPI adapter, conformance suite, encrypted account linking, funds/positions/holdings views; order egress locked |
 | 7 | Live Execution (gated by legal review) | Planned |
-| 8 | WaveAI | Planned |
+| 8 | WaveAI | **Working build**: 7 agents, permissioned tool registry (reads + confirmed drafts/backtests/paper deployments only), advice/return-claim guardrails, PII-redacted AI audit, per-user/org metering; rule-based when no AI key is configured |
 | 9 | Strategy Marketplace (legal-gated) | Planned |
 | 10 | Subscription & Billing | Planned |
 | 11 | Admin (full) | Planned |
@@ -54,6 +54,7 @@ Each phase begins only after written client approval of the previous phase.
 | 05 | [Compliance Implementation Matrix](docs/05-compliance-matrix.md) | SEBI retail algo framework, NSE/BSE/MCX procedures, RBI/FEMA, FIU-IND, DPDP — each mapped to system controls, with sources and verification status |
 | 06 | [Development Roadmap](docs/06-roadmap.md) | Phases 0–12 with deliverables, exit criteria and proposed Phase 1 scope |
 | 07 | [Broker Integration](docs/07-broker-integration.md) | Angel One SmartAPI integration spec (auth, endpoints, rate limits, static IP, error/status mapping, security), conformance suite, research pack for 10 more brokers/venues |
+| 08 | [WaveAI](docs/08-waveai.md) | Agents, gateway, tool registry and permissions, guardrails, PII-redacted audit, metering, evaluation thresholds and open items |
 
 ### Planned deliverables (later phases)
 
@@ -104,7 +105,7 @@ cd services/api && uvicorn tw_api.asgi:app --reload      # :8000, SQLite dev DB
 cd apps/web && npm ci && npm run dev                     # :3000
 ```
 
-Tests: `pytest` in `libs/wave-core` (157 + 1 skipped, incl. the broker conformance suite run against MockBroker and Angel One) and `services/api` (32 end-to-end API tests, incl. broker linking against a fake SmartAPI). No test touches the network.
+Tests: `pytest` in `libs/wave-core` (163 + 1 skipped, incl. the broker conformance suite run against MockBroker and Angel One) and `services/api` (190 tests: end-to-end API, broker linking against a fake SmartAPI, and the WaveAI security, red-team/evaluation and tool-permission suites). No test touches the network.
 
 ## Broker linking (Phase 6, read-only)
 
@@ -145,5 +146,17 @@ WaveAI drafts strategies through an LLM gateway (`services/api/tw_api/modules/ai
 - Reorder or trim with `LLM_PRIORITY=groq,gemini,...`. Providers without a key are skipped.
 - A 429/402/quota error puts a provider on cooldown (`LLM_COOLDOWN_SECONDS`, default 900, or longer if the provider sends `Retry-After`); timeouts and 5xx get a 60-second cooldown; the request moves straight to the next provider.
 - Every LLM draft must pass the Strategy DSL validator; invalid output is discarded and the rule-based parser answers instead.
-- `GET /api/v1/ai/providers` shows the live chain (never keys); the WaveAI page shows it too, and each draft is labelled with the provider and model that wrote it.
-- The gateway has no tools: AI can't save, deploy, trade or change risk limits.
+- `GET /api/v1/ai/providers` shows the live chain (never keys); `GET /api/v1/ai/status` tells the UI whether an LLM is configured, and each reply is labelled with the provider and model that wrote it, or "Rule-based".
+- With no key configured, every agent still works in rule-based mode, and the UI says so.
+- Set `AI_REQUIRE_NO_TRAINING=true` and list verified providers in `LLM_NO_TRAINING_PROVIDERS` to call only providers whose terms exclude training on prompts.
+
+### WaveAI agents and permissions (Phase 8)
+
+Seven agents (strategy builder, backtest explainer, research, analytics, risk monitor, portfolio, developer support) work through an allow-listed tool registry (`services/api/tw_api/modules/ai/tools.py`):
+
+- **Read** tools run immediately: strategies, backtests, paper accounts, indicator catalogue, instruments, market data.
+- **Write** tools only create a proposal: save a draft strategy, start a backtest, start a paper deployment. Each runs only when the same user presses **Confirm** (`POST /api/v1/ai/actions/{id}/confirm`).
+- **Never**: orders, live deployment, risk-limit or kill-switch changes. These tools can't be registered or called, and `tests/test_ai_security.py` proves it.
+- Advice, price predictions and return claims are refused; replies are filtered and carry a SEBI-style disclaimer. Every turn is in the hash-chained audit log with PII redacted. Usage is metered per user and org (`GET /api/v1/ai/usage`).
+
+Details: [docs/08-waveai.md](docs/08-waveai.md).
