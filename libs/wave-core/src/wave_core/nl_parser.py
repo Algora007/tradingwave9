@@ -27,6 +27,10 @@ _IND_ALIASES = {
     "williams %r": "williams_r", "williams r": "williams_r", "roc": "roc", "momentum": "mom",
 }
 _MA_PAT = r"(ema|sma|wma|hma|dema|tema|ma)"
+# "... with 1% stop loss", "... and a 2% target": a risk clause joined without punctuation ends the rule text.
+# "..., exit above 55": an exit with no subject reuses the entry's indicator.
+_SHORT_EXIT = r"(?:exit|cover)\s+(?:when\s+(?:it\s+)?(?:is\s+|goes\s+|crosses\s+)?)?(above|below|over|under)\s+(\d+(?:\.\d+)?)\b"
+_RISK_TAIL = r"\s+(?:with|and)\s+(?:an?\s+)?(?:\d+(?:\.\d+)?\s*%\s*)?(?:stop|sl\b|target|tp\b|take\s*profit|trailing)"
 _NUM = r"(\d+(?:\.\d+)?)"
 
 _TF_PATTERNS = [
@@ -204,14 +208,19 @@ def draft_strategy(prompt: str) -> DraftResult:
         assumptions.append("timeframe defaulted to 15m")
 
     # --- risk -----------------------------------------------------------------
-    def pct(pattern: str) -> float | None:
-        mm = re.search(pattern + rf"\s*(?:of|at|=|:)?\s*{_NUM}\s*%", text)
+    def pct(pattern: str, src: str | None = None) -> float | None:
+        s = text if src is None else src
+        mm = re.search(pattern + rf"\s*(?:of|at|=|:)?\s*{_NUM}\s*%", s)
+        if mm:
+            return float(mm.group(1))
+        # reversed order: "1% stop loss", "2% target", "1.5% trailing stop"
+        mm = re.search(rf"{_NUM}\s*%\s*" + pattern, s)
         return float(mm.group(1)) if mm else None
 
-    trailing = pct(r"trailing\s+(?:stop(?:\s*loss)?|sl)")
-    text_wo_trailing = re.sub(r"trailing\s+(?:stop(?:\s*loss)?|sl)\s*(?:of|at|=|:)?\s*\d+(?:\.\d+)?\s*%", "", text)
-    mm = re.search(rf"(?:stop\s*-?\s*loss|\bsl\b|\bstop\b)\s*(?:of|at|=|:)?\s*{_NUM}\s*%", text_wo_trailing)
-    stop = float(mm.group(1)) if mm else None
+    trail_pat = r"trailing\s+(?:stop(?:\s*-?\s*loss)?|sl\b)"
+    trailing = pct(trail_pat)
+    text_wo_trailing = re.sub(rf"(?:{trail_pat}\s*(?:of|at|=|:)?\s*\d+(?:\.\d+)?\s*%|\d+(?:\.\d+)?\s*%\s*{trail_pat})", "", text)
+    stop = pct(r"(?:stop\s*-?\s*loss|\bsl\b|\bstop\b)", text_wo_trailing)
     target = pct(r"(?:target|take\s*profit|\btp\b|profit\s+target)")
     partials = []
     for mm in re.finditer(rf"book\s+{_NUM}\s*%\s*(?:of\s+(?:the\s+)?(?:position|qty|quantity)\s+)?at\s+\+?{_NUM}\s*%", text):
@@ -247,10 +256,10 @@ def draft_strategy(prompt: str) -> DraftResult:
 
     # --- entry / exit clauses -------------------------------------------------
     entry_text = exit_text = ""
-    em = re.search(r"\b(?:when|if|once)\b\s+(.*?)(?=(?:[,.;]?\s*(?:and\s+)?(?:exit|sell|close|cover)\s+(?:when|if|on)\b)|[,.;]\s*(?:stop|sl\b|target|tp\b|take|trailing|risk|book|intraday|square|on\s+\d|using|\d+\s*%)|$)", text)
+    em = re.search(rf"\b(?:when|if|once)\b\s+(.*?)(?=(?:[,.;]?\s*(?:and\s+)?(?:exit|sell|close|cover)\s+(?:when|if|on)\b)|[,.;]?\s*(?:and\s+)?{_SHORT_EXIT}|[,.;]\s*(?:stop|sl\b|target|tp\b|take|trailing|risk|book|intraday|square|on\s+\d|using|\d+(?:\.\d+)?\s*%)|{_RISK_TAIL}|$)", text)
     if em:
         entry_text = em.group(1)
-    xm = re.search(r"\b(?:exit|sell|close|cover)\s+(?:when|if|on)\s+(.*?)(?=[,.;]\s*(?:stop|sl\b|target|tp\b|take|trailing|risk|book|intraday|square|on\s+\d|using|\d+\s*%)|$)", text)
+    xm = re.search(rf"\b(?:exit|sell|close|cover)\s+(?:when|if|on)\s+(.*?)(?=[,.;]\s*(?:stop|sl\b|target|tp\b|take|trailing|risk|book|intraday|square|on\s+\d|using|\d+(?:\.\d+)?\s*%)|{_RISK_TAIL}|$)", text)
     if xm:
         exit_text = xm.group(1)
     # strip trailing qualifiers ("on 15 min", "on reliance", "daily")
@@ -270,7 +279,14 @@ def draft_strategy(prompt: str) -> DraftResult:
     exit_conds, exit_logic, bad_exit = _parse_rules(clean(exit_text)) if exit_text else ([], "OR", [])
     for b in bad_exit:
         needs.append(f"exit: could not understand '{b}'")
-    if not exit_text and len(entry_conds) == 1 and entry_conds[0]["op"].startswith("crosses"):
+    short_exit = re.search(_SHORT_EXIT, text)
+    if not exit_text and short_exit and entry_conds and "ind" in entry_conds[0]["left"]:
+        left = entry_conds[0]["left"]
+        exit_conds = [{"left": left, "op": ">" if short_exit.group(1) in ("above", "over") else "<",
+                       "right": {"value": float(short_exit.group(2))}}]
+        exit_logic = "OR"
+        assumptions.append(f"exit compares the entry indicator ({left['ind'].upper()}) with {short_exit.group(2)}")
+    elif not exit_text and len(entry_conds) == 1 and entry_conds[0]["op"].startswith("crosses"):
         opp = _opposite(entry_conds[0])
         if opp:
             exit_conds, exit_logic = [opp], "OR"
