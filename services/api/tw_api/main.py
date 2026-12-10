@@ -23,6 +23,7 @@ from .core.config import Settings, get_settings
 from .core.db import TenancyViolation, create_all, get_engine, init_engine
 from .core.ratelimit import RateLimitMiddleware
 from .modules.admin.router import router as admin_router
+from .modules.ai.gateway import gateway as ai_gateway
 from .modules.ai.router import router as ai_router
 from .modules.audit.router import router as audit_router
 from .modules.backtest.router import router as backtest_router
@@ -47,7 +48,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description=(
             "Market data is **synthetic**; broker accounts (Angel One) link **read-only**; live trading is **disabled** "
             "(403) pending the regulatory gate; "
-            "WaveAI drafting is rule-based (no LLM)."
+            "WaveAI agents use an LLM only when a provider key is configured server-side, otherwise rule-based; "
+            "AI tools are read-only except confirmed drafts, backtests and paper deployments."
         ),
         openapi_url=f"{settings.api_prefix}/openapi.json",
         docs_url=f"{settings.api_prefix}/docs",
@@ -84,7 +86,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "market_data": "synthetic",
             "live_trading": False,
             "broker_accounts": "read-only",
-            "ai": "rule-based",
+            "ai": "llm" if ai_gateway.configured() else "rule-based",
         }
 
     app.add_api_route("/health", health, methods=["GET"], tags=["health"], include_in_schema=False)

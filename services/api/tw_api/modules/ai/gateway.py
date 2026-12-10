@@ -13,7 +13,13 @@ Configuration (environment):
   LLM_TIMEOUT_SECONDS request timeout per provider (default 45)
   LLM_COOLDOWN_SECONDS cooldown after a quota/rate-limit hit (default 900; a Retry-After header wins when larger)
 
-Safety: the gateway only returns text. It has no tools and no access to orders, brokers or risk limits.
+  LLM_NO_TRAINING_PROVIDERS comma list of provider ids whose contract/tier the operator has verified excludes training
+                      on prompts (FR-AI-005). Shown in /ai/providers; never inferred.
+  AI_REQUIRE_NO_TRAINING  when true, providers not in LLM_NO_TRAINING_PROVIDERS are skipped (recommended in production)
+
+Safety: the gateway only returns text/JSON. Tools live in ``tools.py`` behind a permission registry; the gateway itself
+has no access to orders, brokers or risk limits. Callers must redact PII (``pii.py``) before building messages.
+Token usage reported by the provider is exposed in the trace so ``metering.py`` can meter it per user and org.
 """
 
 from __future__ import annotations
@@ -45,6 +51,11 @@ class Provider:
     @property
     def api_key(self) -> str | None:
         return os.environ.get(self.key_env) or None
+
+    @property
+    def no_training_attested(self) -> bool:
+        ids = {x.strip().lower() for x in os.environ.get("LLM_NO_TRAINING_PROVIDERS", "").split(",") if x.strip()}
+        return self.id in ids
 
     @property
     def model(self) -> str:
@@ -97,8 +108,20 @@ class LLMGateway:
         self._health: dict[str, _Health] = {pid: _Health() for pid in PROVIDERS}
         self._model_cache: dict[str, tuple[float, list[str]]] = {}
         self._model_cooldown: dict[tuple[str, str], float] = {}
+        self._tl = threading.local()
 
     # -------------------------------------------------------------- config
+    @staticmethod
+    def require_no_training() -> bool:
+        return os.environ.get("AI_REQUIRE_NO_TRAINING", "false").strip().lower() in ("1", "true", "yes", "on")
+
+    def usable(self, p: Provider) -> bool:
+        return p.api_key is not None and (p.no_training_attested or not self.require_no_training())
+
+    def configured(self) -> bool:
+        """True when at least one provider in the priority list could be called (key present, terms allowed)."""
+        return any(self.usable(p) for p in self.priority())
+
     @staticmethod
     def priority() -> list[Provider]:
         ids = [x.strip().lower() for x in os.environ.get("LLM_PRIORITY", DEFAULT_PRIORITY).split(",") if x.strip()]
@@ -122,7 +145,9 @@ class LLMGateway:
             out.append({
                 "rank": rank, "id": p.id, "label": p.label, "model": p.model,
                 "configured": p.api_key is not None,
-                "state": "no_key" if p.api_key is None else ("cooldown" if cooling else "ready"),
+                "no_training_attested": p.no_training_attested,
+                "state": "no_key" if p.api_key is None else (
+                    "terms_blocked" if not self.usable(p) else ("cooldown" if cooling else "ready")),
                 "cooldown_seconds_left": int(h.cooldown_until - now) if cooling else 0,
                 "successes": h.successes, "failures": h.failures, "last_error": h.last_error,
             })
@@ -164,13 +189,26 @@ class LLMGateway:
             quota = any(w in text for w in ("quota", "exhaust", "rate limit", "limit reached", "credits"))
             raise ProviderError(f"http {r.status_code}", exhausted=quota)
         try:
-            return r.json()["choices"][0]["message"]["content"] or ""
+            data = r.json()
+            content = data["choices"][0]["message"]["content"] or ""
+            u = data.get("usage") if isinstance(data, dict) else None
+            self._tl.usage = {
+                "prompt_tokens": int(u.get("prompt_tokens") or 0), "completion_tokens": int(u.get("completion_tokens") or 0),
+            } if isinstance(u, dict) else None
+            return content
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise ProviderError("malformed response") from exc
 
     def complete_json(self, system: str, user: str, *, client: httpx.Client | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         """Return (parsed JSON, trace). Raises ``AllProvidersExhausted`` when no provider answered usefully."""
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        return self.chat_json([{"role": "system", "content": system}, {"role": "user", "content": user}], client=client)
+
+    def chat_json(self, messages: list[dict[str, str]], *, client: httpx.Client | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Multi-turn variant of ``complete_json``: the provider must answer with one JSON object.
+
+        The trace carries ``usage`` ({prompt_tokens, completion_tokens}, estimated from characters when the provider
+        does not report it) for metering.
+        """
         attempts: list[dict[str, Any]] = []
         own = client is None
         client = client or httpx.Client()
@@ -180,10 +218,14 @@ class LLMGateway:
                 if p.api_key is None:
                     attempts.append({"provider": p.id, "skipped": "no_key"})
                     continue
+                if not self.usable(p):
+                    attempts.append({"provider": p.id, "skipped": "terms_not_attested"})
+                    continue
                 if h.cooldown_until > time.time():
                     attempts.append({"provider": p.id, "skipped": "cooldown"})
                     continue
                 t0 = time.perf_counter()
+                self._tl.usage = None
                 try:
                     try:
                         raw = self._call(p, messages, client)
@@ -205,7 +247,10 @@ class LLMGateway:
                     h.last_used = time.time()
                     h.last_error = None
                 attempts.append({"provider": p.id, "ok": True, "ms": int((time.perf_counter() - t0) * 1000)})
-                return data, {"provider": p.id, "label": p.label, "model": p.model, "attempts": attempts}
+                usage = getattr(self._tl, "usage", None) or {
+                    "prompt_tokens": sum(len(m.get("content", "")) for m in messages) // 4,
+                    "completion_tokens": len(raw) // 4, "estimated": True}
+                return data, {"provider": p.id, "label": p.label, "model": p.model, "attempts": attempts, "usage": usage}
         finally:
             if own:
                 client.close()
