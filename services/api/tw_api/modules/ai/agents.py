@@ -175,7 +175,7 @@ def backtest_flags(b: dict[str, Any]) -> list[str]:
         out.append(f"Only {n} trades. That is too few to tell skill from luck; widen the date range or test more instruments.")
     if (m.get("sharpe") or 0) > 3 and n < 100:
         out.append("A Sharpe above 3 on under 100 trades is a classic overfitting sign. Check it out of sample.")
-    if ts.get("top_decile_share_of_profits") and ts["top_decile_share_of_profits"] > 0.6:
+    if (m.get("net_pnl") or 0) > 0 and (ts.get("top_decile_share_of_profits") or 0) > 0.6:
         out.append("Most of the simulated profit came from the top 10% of trades, so results hinge on a few outliers.")
     if ts.get("charges_share_of_gross") and ts["charges_share_of_gross"] > 0.3:
         out.append(f"Charges ate {pct(ts['charges_share_of_gross'], 0)} of gross P&L; the edge is thin after costs.")

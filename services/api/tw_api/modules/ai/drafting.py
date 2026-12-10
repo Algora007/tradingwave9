@@ -117,7 +117,8 @@ def draft(prompt: str) -> tuple[dict[str, Any], dict[str, Any]]:
     if not v.valid and not result.get("needs_input"):
         result["needs_input"] = [f"fix: {e}" for e in result["errors"][:5]] or ["Describe the entry and exit rules."]
     result["status"] = "ready" if result["valid"] else "needs_input"
-    note = None if llm_used else (trace.get("rejected") or "; ".join(
+    # With no provider configured the mode is already shown as rule-based; a note only explains a fallback.
+    note = None if llm_used or not gateway.configured() else (trace.get("rejected") or "; ".join(
         f"{a['provider']}: {a.get('error') or a.get('skipped')}" for a in trace.get("attempts", [])) or None)
     return result | {
         "engine": engine, "llm_used": llm_used,
