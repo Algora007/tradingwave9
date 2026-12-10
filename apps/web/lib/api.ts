@@ -54,8 +54,40 @@ export interface Strategy {
 export interface StrategyVersion { version: number; dsl: StrategyDSL; created_at: string; [k: string]: unknown }
 export interface ValidateResult { valid: boolean; errors: (string | { loc?: unknown; msg?: string })[]; preview: string }
 export interface AiDraft { dsl: StrategyDSL; preview: string; needs_input: string[]; assumptions?: string[]; engine?: string; llm_used?: boolean; provider?: string | null; model?: string | null }
-export interface AiProvider { rank: number; id: string; label: string; model: string; configured: boolean; state: "ready" | "cooldown" | "no_key"; cooldown_seconds_left: number; successes: number; failures: number; last_error: string | null }
+export interface AiProvider { rank: number; id: string; label: string; model: string; configured: boolean; no_training_attested?: boolean; state: "ready" | "cooldown" | "no_key" | "terms_blocked"; cooldown_seconds_left: number; successes: number; failures: number; last_error: string | null }
 export interface AiProviders { chain: AiProvider[]; fallback: string; active: string }
+/* WaveAI (Phase 8) */
+export interface AiStatus {
+  mode: "llm" | "rule-based"; llm_configured: boolean; active_provider: string | null; active_model: string | null;
+  note: string | null; require_no_training: boolean; live_trading: false; disclaimer: string;
+  limits: { requests_per_user_per_day: number; requests_per_org_per_day: number; tokens_per_org_per_day: number };
+}
+export interface AiToolInfo { name: string; label: string; access: "read" | "write"; requires_confirmation: boolean; description: string; params: Record<string, string> }
+export interface AiAgent { id: string; name: string; tagline: string; description: string; starters: string[]; context: string[]; tools: AiToolInfo[]; can_write: boolean }
+export type AiToolStatus = "executed" | "proposed" | "confirmed" | "cancelled" | "denied" | "failed" | "expired";
+export interface AiToolCard {
+  id: string; tool: string; label: string; access: "read" | "write" | "denied"; status: AiToolStatus; summary: string;
+  args: Record<string, unknown>; agent: string; requires_confirmation: boolean; result_ref: string | null; error: string | null;
+  expires_at: string | null; result: Record<string, unknown> | null;
+}
+export interface AiStrategyDraft {
+  dsl: StrategyDSL; preview: string; valid: boolean; status: "ready" | "needs_input"; needs_input: string[];
+  assumptions: string[]; errors: string[]; warnings: string[]; engine: string; provider: string | null; model: string | null; llm_note: string | null;
+}
+export interface AiTurn {
+  id: string; agent: string; engine: string; llm_used: boolean; provider: string | null; model: string | null; reply: string;
+  tool_calls: AiToolCard[]; strategy: AiStrategyDraft | null; refused: boolean; refusal_category: "advice" | "returns" | "live" | null;
+  policy: { output_violations: number; input_category: string | null }; pending_confirmations: number; note: string | null; disclaimer: string;
+}
+export interface AiChatRequest { agent: string; message: string; history: { role: "user" | "assistant"; content: string }[]; context?: Record<string, string> }
+export type AiStreamEvent =
+  | { event: "meta"; data: Pick<AiTurn, "id" | "agent" | "engine" | "llm_used" | "provider" | "model" | "refused"> }
+  | { event: "tool"; data: AiToolCard }
+  | { event: "delta"; data: { text: string } }
+  | { event: "done"; data: AiTurn };
+export interface AiUsageTotals { requests: number; prompt_tokens: number; completion_tokens: number; tool_calls: number; refusals: number }
+export interface AiUsage { day: string; limits: AiStatus["limits"]; user: { today: AiUsageTotals; last_30_days: AiUsageTotals }; org: { today: AiUsageTotals; last_30_days: AiUsageTotals }; by_engine_30d: Record<string, number> }
+
 export interface IndicatorParam { name: string; type: string; default: number | string }
 export interface Indicator { name: string; label: string; params: IndicatorParam[]; outputs: string[] }
 export interface Instrument { symbol: string; exchange: string; segment: string; lot_size: number; tick_size: number }
@@ -187,6 +219,49 @@ export async function request<T>(path: string, init: RequestInit & { json?: unkn
   return data as T;
 }
 
+/** POST that answers with server-sent events; calls ``onEvent`` per event. Same auth / health handling as ``request``. */
+export async function streamEvents<E extends { event: string; data: unknown }>(
+  path: string, json: unknown, onEvent: (e: E) => void | Promise<void>, signal?: AbortSignal,
+): Promise<void> {
+  const headers = new Headers({ Accept: "text/event-stream", "Content-Type": "application/json" });
+  const token = tokenStore.get();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}${path}`, { method: "POST", headers, body: JSON.stringify(json), signal });
+  } catch (e) {
+    if ((e as Error)?.name === "AbortError") throw e;
+    setApiDown(true);
+    throw new ApiUnreachableError();
+  }
+  setApiDown(res.status >= 502 && res.status <= 504);
+  if (!res.ok || !res.body) {
+    const text = await res.text().catch(() => "");
+    let data: unknown = text;
+    try { data = JSON.parse(text); } catch { /* not JSON */ }
+    if (res.status === 401 && typeof window !== "undefined") { tokenStore.set(null); window.dispatchEvent(new Event("tw:unauthorized")); }
+    throw new ApiError(res.status, detailToMessage(data, `Request failed (${res.status})`), data);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (value) buf += decoder.decode(value, { stream: true });
+    let i: number;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, i); buf = buf.slice(i + 2);
+      let event = "message"; const data: string[] = [];
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+      }
+      if (data.length) await onEvent({ event, data: JSON.parse(data.join("\n")) } as E);
+    }
+    if (done) break;
+  }
+}
+
 const qs = (o: Record<string, string | number | undefined | null>) => {
   const p = new URLSearchParams();
   Object.entries(o).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== "") p.set(k, String(v)); });
@@ -234,6 +309,17 @@ export const api = {
   ai: {
     draft: (prompt: string) => request<AiDraft>("/ai/strategy-draft", { method: "POST", json: { prompt } }),
     providers: () => request<AiProviders>("/ai/providers"),
+    status: () => request<AiStatus>("/ai/status"),
+    agents: async () => list<AiAgent>(await request<unknown>("/ai/agents")),
+    tools: () => request<{ tools: AiToolInfo[]; hard_denied: string[]; policy: string }>("/ai/tools"),
+    chat: (b: AiChatRequest) => request<AiTurn>("/ai/chat", { method: "POST", json: b }),
+    chatStream: (b: AiChatRequest, onEvent: (e: AiStreamEvent) => void | Promise<void>, signal?: AbortSignal) =>
+      streamEvents<AiStreamEvent>("/ai/chat/stream", b, onEvent, signal),
+    propose: (tool: string, args: Record<string, unknown>, agent = "workspace") =>
+      request<AiToolCard>("/ai/actions", { method: "POST", json: { tool, args, agent } }),
+    confirm: (id: string) => request<AiToolCard>(`/ai/actions/${encodeURIComponent(id)}/confirm`, { method: "POST" }),
+    cancel: (id: string) => request<AiToolCard>(`/ai/actions/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+    usage: () => request<AiUsage>("/ai/usage"),
   },
 
   indicators: async () => list<Indicator>(await request<unknown>("/indicators")),

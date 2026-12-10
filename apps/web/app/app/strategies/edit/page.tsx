@@ -39,14 +39,26 @@ function Editor() {
 
   useEffect(() => { api.indicators().then(setIndicators).catch((e) => setIndErr(errMsg(e))); }, []);
 
+  const fromWaveAI = params.get("from") === "waveai";
   useEffect(() => {
-    if (!id) { setStrategy(null); setLoading(false); return; }
+    if (!id) {
+      setStrategy(null); setLoading(false);
+      if (fromWaveAI) {
+        // An unsaved WaveAI draft handed over by "Open in builder": load it once, then forget it.
+        try {
+          const raw = sessionStorage.getItem("tw.waveai.draft");
+          sessionStorage.removeItem("tw.waveai.draft");
+          if (raw) { const d = JSON.parse(raw) as StrategyDSL; setModel(fromDsl({ ...emptyDsl(d.name), ...d })); setTags("waveai"); setCodeKey((k) => k + 1); }
+        } catch { /* storage blocked or bad JSON: start from the empty template */ }
+      }
+      return;
+    }
     setLoading(true); setLoadErr(null);
     api.strategies.get(id).then((s) => {
       setStrategy(s); setModel(fromDsl({ ...emptyDsl(s.name), ...s.dsl, name: s.dsl?.name ?? s.name }));
       setFolder(s.folder ?? ""); setTags((s.tags ?? []).join(", ")); setCodeKey((k) => k + 1);
     }).catch((e) => setLoadErr(errMsg(e))).finally(() => setLoading(false));
-  }, [id]);
+  }, [id, fromWaveAI]);
 
   const dsl = toDsl(model);
   const dslStr = JSON.stringify(dsl);
